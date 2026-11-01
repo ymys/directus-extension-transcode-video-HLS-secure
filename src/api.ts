@@ -1082,7 +1082,9 @@ export default {
 						if (keyBaseUrl) {
 							// If keyBaseUrl is explicitly configured:
 							const formattedKeyBaseUrl = keyBaseUrl.endsWith('/') ? keyBaseUrl.slice(0, -1) : keyBaseUrl;
-							const keyRef = useFilenameDisk ? keyBasename : (keyId || keyBasename);
+							const isDirectusEndpoint = formattedKeyBaseUrl.endsWith('/assets') || keyStorageAdapter === 'directus';
+							// For Directus /assets endpoint, always use the key file UUID (keyId) because Directus serves files via /assets/:id, not filename_disk!
+							const keyRef = (isDirectusEndpoint && keyId) ? keyId : (useFilenameDisk ? keyBasename : (keyId || keyBasename));
 							newLine = line.replace(`URI="${originalKeyURI}"`, `URI="${formattedKeyBaseUrl}/${keyRef}"`);
 						} else if (keyId) {
 							// Check if key is stored in a different location than HLS files (e.g. key on Directus, HLS on Cloudflare R2)
@@ -2009,7 +2011,9 @@ export default {
 
 								if (keyBaseUrl) {
 									const formattedKeyBaseUrl = keyBaseUrl.endsWith('/') ? keyBaseUrl.slice(0, -1) : keyBaseUrl;
-									const keyRef = useFilenameDisk ? keyBasename : (currentKeyId || keyBasename);
+									const isDirectusEndpoint = formattedKeyBaseUrl.endsWith('/assets') || isKeyStorageLocal || keyStorageAdapter === 'directus';
+									// For Directus /assets endpoint, always use the key file UUID (currentKeyId) because Directus serves files via /assets/:id, not filename_disk!
+									const keyRef = (isDirectusEndpoint && currentKeyId) ? currentKeyId : (useFilenameDisk ? keyBasename : (currentKeyId || keyBasename));
 									newLine = line.replace(`URI="${originalKeyURI}"`, `URI="${formattedKeyBaseUrl}/${keyRef}"`);
 								} else if (isKeyStorageLocal && currentKeyId) {
 									newLine = line.replace(`URI="${originalKeyURI}"`, `URI="${baseUrl}/assets/${currentKeyId}"`);
