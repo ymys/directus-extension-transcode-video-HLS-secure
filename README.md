@@ -143,7 +143,7 @@ directus/extensions/directus-extension-transcode-video-operation/
 
 - **Original Source Storage Location** (optional, default: `Keep in Directus (Local/Default Storage)`): Where the original uploaded source video file (.mp4) should be stored or archived:
   - **Keep in Directus (Local/Default Storage)** (default): Leaves the original video intact in its current Directus storage location.
-  - **Private Cloudflare R2 Storage (r2_private)**: Uploads a standalone backup copy of the original source video to your private Cloudflare R2 bucket.
+  - **Private Cloudflare R2 Storage (r2_private)**: Uploads the original source video directly to your private Cloudflare R2 bucket using chunked S3 Multipart Upload (50 MiB parts, ~50 MiB max RAM, automatic per-part retry, supporting 3 GB, 5 GB, 10 GB+ source videos without hitting Directus `CopyObject` timeouts or 5 GiB limits). Runs before FFmpeg transcoding so the master archive lands in R2 immediately.
   - **Same as HLS Target Storage**: Uploads the source video backup to the same storage configured for HLS files.
   - **Other Custom Location**: Stores the original video backup in a custom storage location specified by `Original Source Custom Storage Location`.
 

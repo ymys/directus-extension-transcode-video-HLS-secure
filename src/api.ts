@@ -32,6 +32,8 @@ interface OperationContext {
 		FoldersService: new (options: { schema: Record<string, any>; accountability?: any }) => any;
 		[key: string]: any;
 	};
+	database?: any;
+	accountability?: any;
 	getSchema: () => Promise<Record<string, any>>;
 	logger: {
 		info: (message: string, ...args: any[]) => void;
@@ -109,14 +111,14 @@ interface OperationResult {
 	master: {
 		id: string | null;
 		filename_disk: string;
-	};
+	} | null;
 	metadata: {
-		availableQualities: number[];
+		availableQualities: number[] | null;
 		dimensions: {
 			width: number;
 			height: number;
 			isVertical: boolean;
-		};
+		} | null;
 		duration: number;
 		thumbnail: string | null;
 		subtitle: string | null;
@@ -125,6 +127,11 @@ interface OperationResult {
 		s2t_json?: string | null;
 		s2t_error?: string | null;
 	};
+	source_backup?: {
+		id: string;
+		filename_disk: string;
+		storage: string | null;
+	} | null;
 	files: UploadedFile[];
 	error?: string;
 }
@@ -167,8 +174,8 @@ export default {
 			speech2text_timeout,
 			speech2text_poll_interval
 		}: OperationInput,
-		{ env, services, getSchema, logger }: OperationContext
-	): Promise<OperationResult | { error: string }> => {
+		{ env, services, database, accountability, getSchema, logger }: OperationContext
+	): Promise<OperationResult | { error: string } | { skipped: boolean; reason: string }> => {
 		if (!file) {
 			logger.info("[transcode-video-operation] Input file missing");
 			throw new Error("Input file missing");
@@ -328,6 +335,21 @@ export default {
 			: [];
 		const defaultStorageAdapter = storageLocations.length > 0 ? storageLocations[0] : "local";
 
+		// Case-insensitive helper to read STORAGE_<LOCATION>_<SUFFIX> environment variables (matches Directus getConfigFromEnv)
+		const getStorageEnvValue = (location: string, suffix: string): string | undefined => {
+			const exactKey = `STORAGE_${location.toUpperCase()}_${suffix.toUpperCase()}`;
+			if (env[exactKey] !== undefined && env[exactKey] !== null && String(env[exactKey]).trim() !== '') {
+				return String(env[exactKey]).trim();
+			}
+			const targetLower = exactKey.toLowerCase();
+			for (const [k, v] of Object.entries(env)) {
+				if (k.toLowerCase() === targetLower && v !== undefined && v !== null && String(v).trim() !== '') {
+					return String(v).trim();
+				}
+			}
+			return undefined;
+		};
+
 		// Helper function to validate if a storage location exists in Directus
 		const validateStorageExists = (location: string): boolean => {
 			const locLower = location.toLowerCase();
@@ -337,22 +359,19 @@ export default {
 			const inLocationsList = storageLocations.length === 0 || 
 				storageLocations.some(loc => loc.toLowerCase() === locLower);
 
-			const driverKey = `STORAGE_${location.toUpperCase()}_DRIVER`;
-			const hasDriver = !!env[driverKey];
+			const hasDriver = !!getStorageEnvValue(location, 'DRIVER');
 
 			return inLocationsList && hasDriver;
 		};
 
 		// Helper functions for storage resolution (needed early for output directory determination)
 		const resolveStorage = (location: string): string | null => {
-			const envKey = `STORAGE_${location.toUpperCase()}_ROOT`;
-			const envValue = env[envKey];
+			const envValue = getStorageEnvValue(location, 'ROOT');
 
 			if (envValue) {
 				return String(envValue);
 			} else {
-				const driverKey = `STORAGE_${location.toUpperCase()}_DRIVER`;
-				const driver = env[driverKey];
+				const driver = getStorageEnvValue(location, 'DRIVER');
 				if (!driver || driver === 'local') {
 					logger.warn(`[transcode-video-operation] (${filename}) No storage root found for local storage location <%s>`, location);
 				}
@@ -361,8 +380,7 @@ export default {
 		}
 
 		const getStorageDriver = (location: string): string | null => {
-			const envKey = `STORAGE_${location.toUpperCase()}_DRIVER`;
-			const envValue = env[envKey];
+			const envValue = getStorageEnvValue(location, 'DRIVER');
 
 			if (envValue) {
 				return String(envValue);
@@ -720,6 +738,7 @@ export default {
 				title?: string;
 				primaryKey?: string;
 				skipExistingDelete?: boolean;
+				emitEvents?: boolean;
 			} = {}
 		): Promise<string> => {
 			try {
@@ -848,14 +867,16 @@ export default {
 					const storageFullPath = storagePath ? path.join(basePath, storagePath) : null;
 					const isFileInStorageDir = storageFullPath && filePath.startsWith(storageFullPath);
 
+					const mutationOpts = options.emitEvents === false ? { emitEvents: false } : undefined;
+
 					if (isFileLocalStorage && isFileInStorageDir) {
 						// For local storage where file is already in the target storage directory:
 						// Just create or update the database record
 						if (replacePrimaryKey) {
-							await filesService.updateOne(replacePrimaryKey, fileData);
+							await filesService.updateOne(replacePrimaryKey, fileData, mutationOpts);
 							fileId = replacePrimaryKey;
 						} else {
-							fileId = await filesService.createOne(fileData);
+							fileId = await filesService.createOne(fileData, mutationOpts);
 						}
 					} else {
 						// For cloud storage OR local storage when file is in a temp directory:
@@ -870,8 +891,8 @@ export default {
 						});
 
 						fileId = replacePrimaryKey
-							? await filesService.uploadOne(fileStream, fileData, replacePrimaryKey)
-							: await filesService.uploadOne(fileStream, fileData);
+							? await filesService.uploadOne(fileStream, fileData, replacePrimaryKey, mutationOpts)
+							: await filesService.uploadOne(fileStream, fileData, undefined, mutationOpts);
 					}
 
 					// Verify which storage was actually used by reading the file record back
@@ -915,34 +936,593 @@ export default {
 			}
 		};
 
+		// --- Zero-Dependency Direct S3 / Cloudflare R2 Multipart Uploader for Large Original Source Archives ---
+		// Bypasses Directus FilesService.uploadOne(..., replacePrimaryKey)'s temp_ + single CopyObjectCommand bottleneck
+		// (which times out at 120s on multi-GB files, fails hard above 5 GiB on R2, and re-emits files.upload events).
+		interface S3DirectConfig {
+			accessKeyId: string;
+			secretAccessKey: string;
+			bucket: string;
+			region: string;
+			endpoint: string;
+			root: string;
+			forcePathStyle: boolean;
+			acl?: string;
+		}
+
+		const encodeRfc3986 = (str: string): string =>
+			encodeURIComponent(str).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+
+		const sha256Hex = (data: Buffer | string): string =>
+			crypto.createHash('sha256').update(data).digest('hex');
+
+		const hmacSha256 = (key: Buffer | string, data: string): Buffer =>
+			crypto.createHmac('sha256', key).update(data, 'utf8').digest();
+
+		const decodeXmlEntities = (str: string): string =>
+			str
+				.replace(/&amp;/g, '&')
+				.replace(/&lt;/g, '<')
+				.replace(/&gt;/g, '>')
+				.replace(/&quot;/g, '"')
+				.replace(/&apos;/g, "'");
+
+		const escapeXml = (str: string): string =>
+			str
+				.replace(/&/g, '&amp;')
+				.replace(/</g, '&lt;')
+				.replace(/>/g, '&gt;');
+
+		const getS3StorageConfig = (location: string | null | undefined): S3DirectConfig | null => {
+			if (!location) return null;
+			const driver = (getStorageDriver(location) || '').toLowerCase();
+			if (driver !== 's3') return null;
+
+			const accessKeyId = getStorageEnvValue(location, 'KEY');
+			const secretAccessKey = getStorageEnvValue(location, 'SECRET');
+			const bucket = getStorageEnvValue(location, 'BUCKET');
+			if (!accessKeyId || !secretAccessKey || !bucket) {
+				return null;
+			}
+
+			const rawEndpoint = getStorageEnvValue(location, 'ENDPOINT');
+			const isR2Endpoint = !!(rawEndpoint && rawEndpoint.toLowerCase().includes('.r2.cloudflarestorage.com'));
+			const region = getStorageEnvValue(location, 'REGION') || (isR2Endpoint ? 'auto' : 'us-east-1');
+			const endpoint = rawEndpoint
+				? (/^https?:\/\//i.test(rawEndpoint) ? rawEndpoint : `https://${rawEndpoint}`)
+				: `https://s3.${region}.amazonaws.com`;
+
+			const rawRoot = getStorageEnvValue(location, 'ROOT') || '';
+			const cleanRoot = rawRoot.replace(/\\/g, '/').replace(/^\.?\/+|\/+$/g, '');
+			const root = cleanRoot === '.' ? '' : cleanRoot;
+
+			const forcePathStyleRaw = getStorageEnvValue(location, 'FORCE_PATH_STYLE') ?? getStorageEnvValue(location, 'S3_FORCE_PATH_STYLE');
+			const forcePathStyle = forcePathStyleRaw !== undefined
+				? ['true', '1', 'yes'].includes(forcePathStyleRaw.toLowerCase())
+				: Boolean(rawEndpoint);
+
+			const acl = getStorageEnvValue(location, 'ACL');
+
+			return {
+				accessKeyId,
+				secretAccessKey,
+				bucket,
+				region,
+				endpoint,
+				root,
+				forcePathStyle,
+				acl
+			};
+		};
+
+		const buildS3SignedOptions = (
+			cfg: S3DirectConfig,
+			method: string,
+			objectKey: string,
+			query: Record<string, string> = {},
+			payloadHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+			extraHeaders: Record<string, string> = {}
+		) => {
+			const parsedEndpoint = new URL(cfg.endpoint);
+			const basePath = parsedEndpoint.pathname.replace(/\/+$/, '');
+			const cleanKey = objectKey.replace(/^\/+/, '');
+			const fullObjectKey = cfg.root ? `${cfg.root}/${cleanKey}` : cleanKey;
+			const encodedKey = fullObjectKey.split('/').map(encodeRfc3986).join('/');
+
+			const hostHeader = cfg.forcePathStyle
+				? parsedEndpoint.host
+				: `${cfg.bucket}.${parsedEndpoint.host}`;
+			const hostname = cfg.forcePathStyle
+				? parsedEndpoint.hostname
+				: `${cfg.bucket}.${parsedEndpoint.hostname}`;
+			const canonicalUri = cfg.forcePathStyle
+				? `${basePath}/${encodeRfc3986(cfg.bucket)}/${encodedKey}`
+				: `${basePath}/${encodedKey}`;
+
+			const sortedQueryEntries = Object.entries(query)
+				.map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as [string, string])
+				.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+
+			const canonicalQueryString = sortedQueryEntries.map(([k, v]) => `${k}=${v}`).join('&');
+			const wireQueryString = sortedQueryEntries.map(([k, v]) => (v === '' ? k : `${k}=${v}`)).join('&');
+			const requestPath = wireQueryString ? `${canonicalUri}?${wireQueryString}` : canonicalUri;
+
+			const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
+			const dateStamp = amzDate.slice(0, 8);
+
+			const signHeaders: Record<string, string> = {
+				host: hostHeader,
+				'x-amz-content-sha256': payloadHash,
+				'x-amz-date': amzDate
+			};
+			for (const [hk, hv] of Object.entries(extraHeaders)) {
+				if (hv !== undefined && hv !== null && hv !== '') {
+					signHeaders[hk.toLowerCase()] = String(hv).trim();
+				}
+			}
+
+			const sortedHeaderKeys = Object.keys(signHeaders).sort();
+			const canonicalHeaders = sortedHeaderKeys.map((k) => `${k}:${signHeaders[k]}\n`).join('');
+			const signedHeaders = sortedHeaderKeys.join(';');
+
+			const canonicalRequest = [
+				method.toUpperCase(),
+				canonicalUri,
+				canonicalQueryString,
+				canonicalHeaders,
+				signedHeaders,
+				payloadHash
+			].join('\n');
+
+			const credentialScope = `${dateStamp}/${cfg.region}/s3/aws4_request`;
+			const stringToSign = [
+				'AWS4-HMAC-SHA256',
+				amzDate,
+				credentialScope,
+				sha256Hex(canonicalRequest)
+			].join('\n');
+
+			const kDate = hmacSha256(`AWS4${cfg.secretAccessKey}`, dateStamp);
+			const kRegion = hmacSha256(kDate, cfg.region);
+			const kService = hmacSha256(kRegion, 's3');
+			const kSigning = hmacSha256(kService, 'aws4_request');
+			const signature = crypto.createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+
+			const authorization = `AWS4-HMAC-SHA256 Credential=${cfg.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+			return {
+				isHttps: parsedEndpoint.protocol === 'https:',
+				hostname,
+				port: parsedEndpoint.port ? Number(parsedEndpoint.port) : undefined,
+				requestPath,
+				headers: {
+					...signHeaders,
+					Authorization: authorization
+				} as Record<string, string>
+			};
+		};
+
+		const sendS3Request = async (
+			cfg: S3DirectConfig,
+			method: string,
+			objectKey: string,
+			options: {
+				query?: Record<string, string>;
+				body?: Buffer;
+				contentType?: string;
+				acl?: string;
+				agent?: any;
+				timeoutMs?: number;
+			} = {}
+		): Promise<{ statusCode: number; headers: Record<string, any>; body: string }> => {
+			const bodyBuf = options.body;
+			const payloadHash = bodyBuf
+				? sha256Hex(bodyBuf)
+				: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+			const extraHeaders: Record<string, string> = {};
+			if (options.contentType) {
+				extraHeaders['content-type'] = options.contentType;
+			}
+			if (options.acl) {
+				extraHeaders['x-amz-acl'] = options.acl;
+			}
+
+			const signed = buildS3SignedOptions(
+				cfg,
+				method,
+				objectKey,
+				options.query || {},
+				payloadHash,
+				extraHeaders
+			);
+
+			if (bodyBuf) {
+				signed.headers['Content-Length'] = String(bodyBuf.length);
+			} else if (method.toUpperCase() === 'PUT' || method.toUpperCase() === 'POST') {
+				signed.headers['Content-Length'] = '0';
+			}
+
+			const transport = signed.isHttps ? https : http;
+			const timeoutMs = options.timeoutMs ?? 300_000;
+
+			return new Promise((resolve, reject) => {
+				const req = transport.request(
+					{
+						method: method.toUpperCase(),
+						hostname: signed.hostname,
+						port: signed.port,
+						path: signed.requestPath,
+						headers: signed.headers,
+						agent: options.agent
+					},
+					(res) => {
+						const chunks: Buffer[] = [];
+						res.on('data', (chunk: Buffer) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+						res.on('end', () => {
+							resolve({
+								statusCode: res.statusCode || 0,
+								headers: res.headers || {},
+								body: Buffer.concat(chunks).toString('utf8')
+							});
+						});
+						res.on('error', reject);
+					}
+				);
+
+				req.setTimeout(timeoutMs, () => {
+					req.destroy(new Error(`S3 ${method} request timed out after ${timeoutMs}ms`));
+				});
+				req.on('error', reject);
+
+				if (bodyBuf && bodyBuf.length > 0) {
+					req.end(bodyBuf);
+				} else {
+					req.end();
+				}
+			});
+		};
+
+		const headObjectS3Direct = async (
+			cfg: S3DirectConfig,
+			objectKey: string
+		): Promise<{ exists: boolean; size: number }> => {
+			const res = await sendS3Request(cfg, 'HEAD', objectKey, { timeoutMs: 30_000 });
+			if (res.statusCode === 200) {
+				const lenHeader = res.headers['content-length'];
+				const size = lenHeader !== undefined ? Number(lenHeader) : 0;
+				return { exists: true, size: isNaN(size) ? 0 : size };
+			}
+			if (res.statusCode === 404) {
+				return { exists: false, size: 0 };
+			}
+			throw new Error(`S3 HEAD check failed for "${objectKey}" (HTTP ${res.statusCode}): ${res.body}`);
+		};
+
+		const downloadObjectS3Direct = async (
+			cfg: S3DirectConfig,
+			objectKey: string,
+			destPath: string
+		): Promise<void> => {
+			const signed = buildS3SignedOptions(cfg, 'GET', objectKey);
+			const transport = signed.isHttps ? https : http;
+
+			await new Promise<void>((resolve, reject) => {
+				const req = transport.request(
+					{
+						method: 'GET',
+						hostname: signed.hostname,
+						port: signed.port,
+						path: signed.requestPath,
+						headers: signed.headers
+					},
+					(res) => {
+						if (res.statusCode !== 200) {
+							const errChunks: Buffer[] = [];
+							res.on('data', (c: Buffer) => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+							res.on('end', () => {
+								reject(new Error(`S3 GET failed for "${objectKey}" (HTTP ${res.statusCode}): ${Buffer.concat(errChunks).toString('utf8')}`));
+							});
+							res.on('error', reject);
+							return;
+						}
+						const writeStream = fs.createWriteStream(destPath);
+						res.pipe(writeStream);
+						writeStream.on('finish', () => {
+							writeStream.close();
+							resolve();
+						});
+						writeStream.on('error', reject);
+						res.on('error', reject);
+					}
+				);
+				req.setTimeout(600_000, () => {
+					req.destroy(new Error(`S3 GET download timed out for "${objectKey}"`));
+				});
+				req.on('error', reject);
+				req.end();
+			});
+		};
+
+		const uploadFileToS3Direct = async (
+			cfg: S3DirectConfig,
+			localFilePath: string,
+			objectKey: string,
+			contentType: string
+		): Promise<void> => {
+			const stat = fs.statSync(localFilePath);
+			const fileSize = stat.size;
+			const isHttpsEndpoint = cfg.endpoint.toLowerCase().startsWith('https://');
+			const keepAliveAgent = isHttpsEndpoint
+				? new https.Agent({ keepAlive: true, maxSockets: 4 })
+				: new http.Agent({ keepAlive: true, maxSockets: 4 });
+
+			const sleepMs = (msVal: number) => new Promise((r) => setTimeout(r, msVal));
+			const maxRetries = 4;
+
+			const readExactChunk = async (
+				fh: fs.promises.FileHandle,
+				targetBuf: Buffer,
+				length: number,
+				fileOffset: number
+			): Promise<Buffer> => {
+				let totalRead = 0;
+				while (totalRead < length) {
+					const { bytesRead } = await fh.read(targetBuf, totalRead, length - totalRead, fileOffset + totalRead);
+					if (bytesRead === 0) break;
+					totalRead += bytesRead;
+				}
+				return targetBuf.subarray(0, totalRead);
+			};
+
+			try {
+				const singlePutThreshold = 20 * 1024 * 1024; // 20 MiB
+
+				if (fileSize <= singlePutThreshold) {
+					const fileBuffer = await fs.promises.readFile(localFilePath);
+					let lastErr: Error | null = null;
+					for (let attempt = 1; attempt <= maxRetries; attempt++) {
+						try {
+							const putRes = await sendS3Request(cfg, 'PUT', objectKey, {
+								body: fileBuffer,
+								contentType,
+								acl: cfg.acl,
+								agent: keepAliveAgent,
+								timeoutMs: 300_000
+							});
+							if (putRes.statusCode >= 200 && putRes.statusCode < 300) {
+								lastErr = null;
+								break;
+							}
+							throw new Error(`HTTP ${putRes.statusCode}: ${putRes.body.slice(0, 500)}`);
+						} catch (err) {
+							lastErr = err instanceof Error ? err : new Error(String(err));
+							if (attempt < maxRetries) {
+								const backoff = 1000 * Math.pow(2, attempt - 1);
+								logger.warn(`[transcode-video-operation] (${filename}) S3 PUT attempt ${attempt}/${maxRetries} failed for ${objectKey}, retrying in ${backoff}ms: ${lastErr.message}`);
+								await sleepMs(backoff);
+							}
+						}
+					}
+					if (lastErr) {
+						throw new Error(`Direct S3 PUT failed for "${objectKey}" after ${maxRetries} attempts: ${lastErr.message}`);
+					}
+				} else {
+					// S3 Multipart Upload (50 MiB chunks, dynamically scaled for >450 GB files up to 5 TiB; max 50 MiB RAM)
+					const minFiveMiB = 5 * 1024 * 1024;
+					let partSize = 50 * 1024 * 1024; // 50 MiB
+					if (Math.ceil(fileSize / partSize) > 9000) {
+						partSize = Math.ceil(fileSize / 9000 / minFiveMiB) * minFiveMiB;
+					}
+					const totalParts = Math.ceil(fileSize / partSize);
+					const fileSizeMB = (fileSize / (1024 * 1024)).toFixed(1);
+
+					logger.info(`[transcode-video-operation] (${filename}) Starting S3 Multipart Upload for "${objectKey}" (${fileSizeMB} MiB across ${totalParts} part(s) of ${(partSize / (1024 * 1024)).toFixed(0)} MiB) to bucket "${cfg.bucket}"...`);
+
+					// 1. Initiate Multipart Upload
+					const initRes = await sendS3Request(cfg, 'POST', objectKey, {
+						query: { uploads: '' },
+						contentType,
+						acl: cfg.acl,
+						agent: keepAliveAgent,
+						timeoutMs: 60_000
+					});
+					if (initRes.statusCode < 200 || initRes.statusCode >= 300) {
+						throw new Error(`CreateMultipartUpload failed (HTTP ${initRes.statusCode}): ${initRes.body.slice(0, 500)}`);
+					}
+					const uploadIdMatch = initRes.body.match(/<UploadId>([^<]+)<\/UploadId>/);
+					if (!uploadIdMatch || !uploadIdMatch[1]) {
+						throw new Error(`CreateMultipartUpload response missing <UploadId>: ${initRes.body.slice(0, 500)}`);
+					}
+					const uploadId = decodeXmlEntities(uploadIdMatch[1].trim());
+
+					const completedParts: Array<{ partNumber: number; etag: string }> = [];
+					let fileHandle: fs.promises.FileHandle | null = null;
+
+					try {
+						fileHandle = await fs.promises.open(localFilePath, 'r');
+						// Reuse a single fixed buffer so RAM stays strictly capped at ~50 MiB even for 10 GB+ files
+						const reusableBuf = Buffer.allocUnsafe(Math.min(partSize, fileSize));
+						const logStep = Math.max(1, Math.floor(totalParts / 10));
+
+						for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+							const byteOffset = (partNumber - 1) * partSize;
+							const expectedLen = Math.min(partSize, fileSize - byteOffset);
+							const chunkSlice = await readExactChunk(fileHandle, reusableBuf, expectedLen, byteOffset);
+
+							if (chunkSlice.length !== expectedLen) {
+								throw new Error(`Unexpected short read on part ${partNumber}/${totalParts}: expected ${expectedLen} bytes, got ${chunkSlice.length}`);
+							}
+
+							let partEtag: string | null = null;
+							let partErr: Error | null = null;
+
+							for (let attempt = 1; attempt <= maxRetries; attempt++) {
+								try {
+									const partRes = await sendS3Request(cfg, 'PUT', objectKey, {
+										query: {
+											partNumber: String(partNumber),
+											uploadId
+										},
+										body: chunkSlice,
+										agent: keepAliveAgent,
+										timeoutMs: 300_000
+									});
+
+									if (partRes.statusCode < 200 || partRes.statusCode >= 300) {
+										throw new Error(`HTTP ${partRes.statusCode}: ${partRes.body.slice(0, 500)}`);
+									}
+
+									const rawEtag = partRes.headers['etag'];
+									if (!rawEtag) {
+										throw new Error(`UploadPart ${partNumber} succeeded (HTTP ${partRes.statusCode}) but response had no ETag header`);
+									}
+
+									const cleanEtag = String(rawEtag).trim();
+									partEtag = cleanEtag.startsWith('"') ? cleanEtag : `"${cleanEtag}"`;
+									partErr = null;
+									break;
+								} catch (err) {
+									partErr = err instanceof Error ? err : new Error(String(err));
+									if (attempt < maxRetries) {
+										const backoff = 1000 * Math.pow(2, attempt - 1);
+										logger.warn(`[transcode-video-operation] (${filename}) UploadPart ${partNumber}/${totalParts} attempt ${attempt}/${maxRetries} failed, retrying in ${backoff}ms: ${partErr.message}`);
+										await sleepMs(backoff);
+									}
+								}
+							}
+
+							if (partErr || !partEtag) {
+								throw new Error(`UploadPart ${partNumber}/${totalParts} failed after ${maxRetries} attempts: ${partErr?.message || 'missing ETag'}`);
+							}
+
+							completedParts.push({ partNumber, etag: partEtag });
+
+							if (partNumber === 1 || partNumber === totalParts || partNumber % logStep === 0) {
+								const uploadedMB = ((byteOffset + expectedLen) / (1024 * 1024)).toFixed(1);
+								const pct = (((byteOffset + expectedLen) / fileSize) * 100).toFixed(1);
+								logger.info(`[transcode-video-operation] (${filename}) S3 Multipart progress for "${objectKey}": part ${partNumber}/${totalParts} (${pct}%, ${uploadedMB}/${fileSizeMB} MiB)`);
+							}
+						}
+
+						await fileHandle.close();
+						fileHandle = null;
+
+						// 2. Complete Multipart Upload
+						const partsXml = completedParts
+							.sort((a, b) => a.partNumber - b.partNumber)
+							.map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${escapeXml(p.etag)}</ETag></Part>`)
+							.join('');
+						const completeXmlBuf = Buffer.from(
+							`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${partsXml}</CompleteMultipartUpload>`,
+							'utf8'
+						);
+
+						const completeRes = await sendS3Request(cfg, 'POST', objectKey, {
+							query: { uploadId },
+							body: completeXmlBuf,
+							contentType: 'application/xml',
+							agent: keepAliveAgent,
+							timeoutMs: 180_000
+						});
+
+						// S3/R2 can return HTTP 200 with an <Error> XML body if final assembly failed
+						if (
+							completeRes.statusCode < 200 ||
+							completeRes.statusCode >= 300 ||
+							completeRes.body.includes('<Error>') ||
+							(!completeRes.body.includes('<CompleteMultipartUploadResult') && !completeRes.body.includes('<ETag>'))
+						) {
+							throw new Error(`CompleteMultipartUpload failed (HTTP ${completeRes.statusCode}): ${completeRes.body.slice(0, 600)}`);
+						}
+					} catch (multipartErr) {
+						if (fileHandle) {
+							try { await fileHandle.close(); } catch (closeErr) {}
+						}
+						// Abort incomplete multipart upload so orphaned parts never accumulate in R2/S3
+						try {
+							await sendS3Request(cfg, 'DELETE', objectKey, {
+								query: { uploadId },
+								agent: keepAliveAgent,
+								timeoutMs: 30_000
+							});
+							logger.info(`[transcode-video-operation] (${filename}) Aborted incomplete S3 multipart upload (${uploadId}) for "${objectKey}"`);
+						} catch (abortErr) {
+							logger.warn(`[transcode-video-operation] (${filename}) Could not abort incomplete S3 multipart upload (${uploadId}):`, abortErr);
+						}
+						throw multipartErr;
+					}
+				}
+
+				// Verify object physically exists on S3/R2 with matching byte size
+				const headCheck = await headObjectS3Direct(cfg, objectKey);
+				if (!headCheck.exists) {
+					throw new Error(`S3 verification failed: object "${objectKey}" not found in bucket "${cfg.bucket}" after upload`);
+				}
+				if (headCheck.size > 0 && headCheck.size !== fileSize) {
+					throw new Error(`S3 size mismatch for "${objectKey}": expected ${fileSize} bytes, found ${headCheck.size} bytes`);
+				}
+			} finally {
+				keepAliveAgent.destroy();
+			}
+		};
+
 		let sourceBackupId: string | null = null;
-		const uploadSourceBackupIfNeeded = async (parentFolderId: string | null = null): Promise<string | null> => {
+		let deferredLocalSourceUnlinkNeeded = false;
+
+		const unlinkLocalSourceFileIfNeeded = (isFinalCleanup = false) => {
+			if (delete_source_file && isLocalSource) {
+				const localRoot = resolveStorage(fileObject.storage);
+				if (localRoot) {
+					const basePath = process.env.PWD || '/directus';
+					const localSourcePath = path.join(basePath, localRoot, fileObject.filename_disk);
+					if (fs.existsSync(localSourcePath)) {
+						// If transcoding has not run yet and filePath points directly to localSourcePath (fallback when isolation failed),
+						// defer unlinking until transcoding finishes so FFmpeg still has its input file.
+						if (!isFinalCleanup && filePath && path.resolve(filePath) === path.resolve(localSourcePath)) {
+							deferredLocalSourceUnlinkNeeded = true;
+							logger.info(`[transcode-video-operation] (${filename}) Deferring local source file deletion (${localSourcePath}) until transcoding completes.`);
+							return;
+						}
+						try {
+							fs.unlinkSync(localSourcePath);
+							deferredLocalSourceUnlinkNeeded = false;
+							logger.info(`[transcode-video-operation] (${filename}) Deleted physical local source file (${localSourcePath}) after moving to ${originalStorageAdapter}.`);
+						} catch (unlinkErr) {
+							logger.warn(`[transcode-video-operation] (${filename}) Could not delete physical local source file ${localSourcePath}:`, unlinkErr);
+						}
+					}
+				}
+			}
+		};
+
+		const uploadSourceBackupIfNeeded = async (
+			parentFolderId: string | null = null,
+			opts: { allowDeferredLocalUnlink?: boolean } = {}
+		): Promise<string | null> => {
 			if (!originalStorageAdapter || originalStorageAdapter === 'directus') {
 				return null;
 			}
 
-			const unlinkLocalSourceFileIfNeeded = () => {
-				if (delete_source_file && isLocalSource) {
-					const localRoot = resolveStorage(fileObject.storage);
-					if (localRoot) {
-						const basePath = process.env.PWD || '/directus';
-						const localSourcePath = path.join(basePath, localRoot, fileObject.filename_disk);
-						if (fs.existsSync(localSourcePath)) {
-							try {
-								fs.unlinkSync(localSourcePath);
-								logger.info(`[transcode-video-operation] (${filename}) Deleted physical local source file (${localSourcePath}) after moving to ${originalStorageAdapter}.`);
-							} catch (unlinkErr) {
-								logger.warn(`[transcode-video-operation] (${filename}) Could not delete physical local source file ${localSourcePath}:`, unlinkErr);
-							}
-						}
-					}
-				}
-			};
+			const s3DirectCfg = getS3StorageConfig(originalStorageAdapter);
+			const isFinalCleanup = !opts.allowDeferredLocalUnlink;
 
 			if (fileObject.storage === originalStorageAdapter) {
-				logger.info(`[transcode-video-operation] (${filename}) Original source file is already stored in target private storage (${originalStorageAdapter}), skipping re-upload.`);
-				unlinkLocalSourceFileIfNeeded();
-				return targetFileId;
+				let verifiedInTarget = true;
+				if (s3DirectCfg) {
+					try {
+						const check = await headObjectS3Direct(s3DirectCfg, fileObject.filename_disk);
+						verifiedInTarget = check.exists && check.size > 0;
+					} catch (headErr) {
+						logger.warn(`[transcode-video-operation] (${filename}) Could not verify existing object in ${originalStorageAdapter}, assuming present:`, headErr);
+					}
+				}
+				if (verifiedInTarget) {
+					logger.info(`[transcode-video-operation] (${filename}) Original source file is already stored in target private storage (${originalStorageAdapter}), skipping re-upload.`);
+					unlinkLocalSourceFileIfNeeded(isFinalCleanup);
+					return targetFileId;
+				}
+				logger.warn(`[transcode-video-operation] (${filename}) DB record indicates ${originalStorageAdapter}, but object "${fileObject.filename_disk}" is missing in bucket; re-uploading...`);
 			}
 
 			// If filePath is missing, attempt to locate isolated source copy in /directus/tmp/transcode
@@ -970,16 +1550,10 @@ export default {
 			}
 
 			const { FilesService } = services;
-			const fsService = new FilesService({ schema: await getSchema() });
+			const fsService = new FilesService({ schema: await getSchema(), accountability: null });
 
 			try {
 				// 1. Check if a record with this filename_disk already exists in directus_files across ANY storage or folder.
-				// Directus's internal assertUniqueFilename() throws ForbiddenError ("You don't have permission to access this.")
-				// if ANY record in directus_files already has the same filename_disk unless that record's primaryKey is passed
-				// to uploadOne(stream, data, primaryKey) so Directus replaces it in-place and passes excludeId to assertUniqueFilename().
-				// Updating in-place also preserves foreign key references (e.g. kajian_files.directus_files_id) and custom fields
-				// (e.g. hls_playlist, duration) on the primary file record, and avoids calling FilesService.deleteMany() which
-				// would otherwise run disk.list(filePrefix) on local storage and delete .key and _thumb.jpg files!
 				const existingRecords = await fsService.readByQuery({
 					filter: {
 						filename_disk: { _eq: fileObject.filename_disk }
@@ -992,9 +1566,18 @@ export default {
 				if (existingRecords && Array.isArray(existingRecords) && existingRecords.length > 0) {
 					const alreadyInTarget = existingRecords.find((r: any) => r.storage === originalStorageAdapter);
 					if (alreadyInTarget && alreadyInTarget.id) {
-						logger.info(`[transcode-video-operation] (${filename}) Original source file already exists in ${originalStorageAdapter} (ID: ${alreadyInTarget.id}), reusing.`);
-						unlinkLocalSourceFileIfNeeded();
-						return String(alreadyInTarget.id);
+						let physicallyPresent = true;
+						if (s3DirectCfg) {
+							try {
+								const check = await headObjectS3Direct(s3DirectCfg, fileObject.filename_disk);
+								physicallyPresent = check.exists && check.size > 0;
+							} catch (e) {}
+						}
+						if (physicallyPresent) {
+							logger.info(`[transcode-video-operation] (${filename}) Original source file already exists in ${originalStorageAdapter} (ID: ${alreadyInTarget.id}), reusing.`);
+							unlinkLocalSourceFileIfNeeded(isFinalCleanup);
+							return String(alreadyInTarget.id);
+						}
 					}
 
 					if (!primarySourceId) {
@@ -1006,7 +1589,7 @@ export default {
 					}
 
 					// Only remove extra duplicate records if there are multiple records with the same filename_disk;
-					// never delete the primary source record (primarySourceId) which we replace in-place.
+					// never delete the primary source record (primarySourceId) which we update in-place.
 					for (const rec of existingRecords) {
 						const recId = rec?.id || rec?.data?.id || (typeof rec === 'string' ? rec : null);
 						if (recId && String(recId) !== String(primarySourceId)) {
@@ -1019,23 +1602,78 @@ export default {
 					}
 				}
 
-				logger.info(`[transcode-video-operation] (${filename}) Uploading original source file (${fileObject.filename_disk}) to private storage: ${originalStorageAdapter} (in-place primaryKey: ${primarySourceId || 'new'})...`);
-				const backupId = await uploadFileToDirectus(filePath, parentFolderId, {
-					mimetype: fileObject.type || 'video/mp4',
-					storage: originalStorageAdapter,
-					filename_disk: fileObject.filename_disk,
-					filename_download: fileObject.filename_download || fileObject.filename_disk,
-					title: fileObject.title || fileObject.filename_disk,
-					width: fileObject.width || (typeof metadata !== 'undefined' ? (metadata as any)?.width : null),
-					height: fileObject.height || (typeof metadata !== 'undefined' ? (metadata as any)?.height : null),
-					primaryKey: primarySourceId,
-					skipExistingDelete: true
-				});
+				const sourceFileSize = fs.statSync(filePath).size;
+				const sourceMimeType = fileObject.type || 'video/mp4';
+				const targetFilenameDisk = fileObject.filename_disk;
+				const diskExt = path.extname(targetFilenameDisk);
+				let downloadName = fileObject.filename_download || targetFilenameDisk;
+				if (diskExt && path.extname(downloadName) !== diskExt) {
+					const dlExt = path.extname(downloadName);
+					const baseDl = dlExt ? downloadName.slice(0, -dlExt.length) : downloadName;
+					downloadName = `${baseDl}${diskExt}`;
+				}
+
+				let backupId: string;
+
+				if (s3DirectCfg) {
+					// Direct S3 / Cloudflare R2 Multipart Upload:
+					// Streams 50 MiB parts straight to <filename_disk> without Directus's temp_ + CopyObjectCommand
+					// (supports 3.3 GB, 5 GB, 10 GB, 50 GB+ cleanly) and updates directus_files in-place with emitEvents: false!
+					logger.info(`[transcode-video-operation] (${filename}) Uploading original source file (${targetFilenameDisk}, ${sourceFileSize} bytes) directly to S3/R2 storage "${originalStorageAdapter}" (primaryKey: ${primarySourceId || 'new'})...`);
+					await uploadFileToS3Direct(s3DirectCfg, filePath, targetFilenameDisk, sourceMimeType);
+
+					const resolvedWidth = fileObject.width || (typeof metadata !== 'undefined' && (metadata as any)?.width && (metadata as any).width !== 99999 ? (metadata as any).width : null);
+					const resolvedHeight = fileObject.height || (typeof metadata !== 'undefined' && (metadata as any)?.height && (metadata as any).height !== 99999 ? (metadata as any).height : null);
+					const resolvedDuration = fileObject.duration || (typeof metadata !== 'undefined' && (metadata as any)?.duration ? (metadata as any).duration : null);
+
+					const dbUpdatePayload: Record<string, any> = {
+						storage: originalStorageAdapter,
+						filename_disk: targetFilenameDisk,
+						filename_download: downloadName,
+						title: fileObject.title || targetFilenameDisk,
+						type: sourceMimeType,
+						filesize: sourceFileSize,
+						modified_on: new Date().toISOString()
+					};
+					if (parentFolderId) {
+						dbUpdatePayload.folder = parentFolderId;
+					}
+					if (resolvedWidth) dbUpdatePayload.width = resolvedWidth;
+					if (resolvedHeight) dbUpdatePayload.height = resolvedHeight;
+					if (resolvedDuration) dbUpdatePayload.duration = resolvedDuration;
+
+					if (primarySourceId) {
+						await fsService.updateOne(primarySourceId, dbUpdatePayload, { emitEvents: false });
+						backupId = String(primarySourceId);
+					} else {
+						const createdKey = await fsService.createOne(
+							{ ...dbUpdatePayload, uploaded_on: new Date().toISOString() },
+							{ emitEvents: false }
+						);
+						backupId = String(createdKey);
+					}
+				} else {
+					// Non-S3 custom storage driver fallback (e.g. GCS, Azure, local, or IAM role without static keys)
+					logger.info(`[transcode-video-operation] (${filename}) Uploading original source file (${targetFilenameDisk}) via Directus FilesService to storage: ${originalStorageAdapter} (in-place primaryKey: ${primarySourceId || 'new'})...`);
+					backupId = await uploadFileToDirectus(filePath, parentFolderId, {
+						mimetype: sourceMimeType,
+						storage: originalStorageAdapter,
+						filename_disk: targetFilenameDisk,
+						filename_download: downloadName,
+						title: fileObject.title || targetFilenameDisk,
+						width: fileObject.width || (typeof metadata !== 'undefined' && (metadata as any)?.width !== 99999 ? (metadata as any)?.width : null),
+						height: fileObject.height || (typeof metadata !== 'undefined' && (metadata as any)?.height !== 99999 ? (metadata as any)?.height : null),
+						primaryKey: primarySourceId,
+						skipExistingDelete: true,
+						emitEvents: false
+					});
+				}
+
 				logger.info(`[transcode-video-operation] (${filename}) Original source file uploaded to private storage (${originalStorageAdapter}) successfully! File ID: ${backupId}`);
 
 				// If delete_source_file is enabled and the source was originally on local disk, remove ONLY the physical .mp4 file
 				// from /directus/uploads (without deleting the DB record that now points to r2_private, and without touching .key / _thumb.jpg)
-				unlinkLocalSourceFileIfNeeded();
+				unlinkLocalSourceFileIfNeeded(isFinalCleanup);
 
 				return backupId;
 			} catch (backupErr) {
@@ -1439,12 +2077,36 @@ export default {
 			}
 		}
 
-		// Helper function to safely stream source file from Directus (via FilesService stream or AssetsService or HTTP with auth)
+		// Helper function to safely stream source file from Directus (via AssetsService sudo stream, direct S3/R2 SigV4 GET, or HTTP with auth)
 		const downloadSourceFileStream = async (fileId: string, destPath: string): Promise<void> => {
-			// 1. Try FilesService.getStream(fileId) directly
+			const schemaObj = await getSchema();
+
+			// 1. Try AssetsService.getAsset(fileId) with sudo (accountability: null) so private R2_Private files always stream regardless of caller permissions
+			try {
+				const { AssetsService } = services;
+				if (AssetsService) {
+					const sudoAssetsService = new AssetsService({ schema: schemaObj, accountability: null });
+					const asset = await sudoAssetsService.getAsset(fileId, {});
+					if (asset && asset.stream) {
+						const writeStream = fs.createWriteStream(destPath);
+						await new Promise<void>((resolve, reject) => {
+							asset.stream.pipe(writeStream);
+							writeStream.on('finish', () => { writeStream.close(); resolve(); });
+							writeStream.on('error', reject);
+							asset.stream.on('error', reject);
+						});
+						logger.info(`[transcode-video-operation] (${filename}) Source stream retrieved via AssetsService.getAsset (sudo)`);
+						return;
+					}
+				}
+			} catch (err) {
+				logger.warn(`[transcode-video-operation] (${filename}) AssetsService.getAsset (sudo) failed, trying FilesService/S3 fallback:`, err instanceof Error ? err.message : String(err));
+			}
+
+			// 2. Try FilesService.getStream(fileId) if available
 			try {
 				const { FilesService } = services;
-				const fsService = new FilesService({ schema: await getSchema(), accountability });
+				const fsService = new FilesService({ schema: schemaObj, accountability: accountability ?? null });
 				if (typeof (fsService as any).getStream === 'function') {
 					const readStream = await (fsService as any).getStream(fileId);
 					const writeStream = fs.createWriteStream(destPath);
@@ -1458,33 +2120,25 @@ export default {
 					return;
 				}
 			} catch (err) {
-				logger.warn(`[transcode-video-operation] (${filename}) FilesService.getStream failed, trying AssetsService fallback:`, err instanceof Error ? err.message : String(err));
+				logger.warn(`[transcode-video-operation] (${filename}) FilesService.getStream failed, trying direct S3/HTTP fallback:`, err instanceof Error ? err.message : String(err));
 			}
 
-			// 2. Try AssetsService.getAsset(fileId)
-			try {
-				const { AssetsService } = services;
-				const assetsService = new AssetsService({ schema: await getSchema(), accountability });
-				const asset = await assetsService.getAsset(fileId, {});
-				if (asset && asset.stream) {
-					const writeStream = fs.createWriteStream(destPath);
-					await new Promise<void>((resolve, reject) => {
-						asset.stream.pipe(writeStream);
-						writeStream.on('finish', () => { writeStream.close(); resolve(); });
-						writeStream.on('error', reject);
-						asset.stream.on('error', reject);
-					});
-					logger.info(`[transcode-video-operation] (${filename}) Source stream retrieved via AssetsService.getAsset`);
+			// 3. Direct S3 / Cloudflare R2 SigV4 GET stream fallback if source file is stored on an S3-compatible bucket
+			const srcS3Cfg = getS3StorageConfig(fileObject?.storage);
+			if (srcS3Cfg && fileObject?.filename_disk) {
+				try {
+					await downloadObjectS3Direct(srcS3Cfg, fileObject.filename_disk, destPath);
+					logger.info(`[transcode-video-operation] (${filename}) Source stream downloaded directly from S3/R2 storage "${fileObject.storage}"`);
 					return;
+				} catch (s3DlErr) {
+					logger.warn(`[transcode-video-operation] (${filename}) Direct S3/R2 download failed, trying HTTP fallback:`, s3DlErr instanceof Error ? s3DlErr.message : String(s3DlErr));
 				}
-			} catch (err) {
-				logger.warn(`[transcode-video-operation] (${filename}) AssetsService.getAsset failed, trying authenticated HTTP request:`, err instanceof Error ? err.message : String(err));
 			}
 
-			// 3. Fallback to HTTP download with Authorization token header
+			// 4. Fallback to HTTP download with Authorization token header
 			const assetUrl = `${baseUrl}/assets/${fileId}`;
 			const headers: Record<string, string> = {};
-			if (accountability && (accountability as any).token) {
+			if (accountability && typeof accountability === 'object' && (accountability as any).token) {
 				headers['Authorization'] = `Bearer ${(accountability as any).token}`;
 			}
 
@@ -1522,7 +2176,7 @@ export default {
 			});
 		};
 
-		// Handle source file location: ALWAYS copy or download to an isolated temporary workspace directory!
+		// Handle source file location: ALWAYS link/copy or download to an isolated temporary workspace directory!
 		// This guarantees that any DB purge or external deletion of local uploads will NEVER touch or destroy our active source file!
 		let filePath: string = '';
 		let tempSourceFile: string | null = null;
@@ -1562,13 +2216,18 @@ export default {
 				const candidatePath = path.join(basePath, `${storagePath}/${fileObject.filename_disk}`);
 				if (fs.existsSync(candidatePath)) {
 					try {
-						// Copy physical local file to isolated workspace
-						fs.copyFileSync(candidatePath, isolatedSourcePath);
+						// Prefer zero-copy hardlink first (0 extra disk space on same volume for 3.3 GB+ files), falling back to copyFileSync across Docker volumes (EXDEV)
+						try {
+							fs.linkSync(candidatePath, isolatedSourcePath);
+							logger.info(`[transcode-video-operation] (${filename}) Hardlinked local source file to isolated temporary workspace (0 extra disk usage): ${isolatedSourcePath}`);
+						} catch (linkErr) {
+							fs.copyFileSync(candidatePath, isolatedSourcePath);
+							logger.info(`[transcode-video-operation] (${filename}) Copied local source file to isolated temporary workspace: ${isolatedSourcePath}`);
+						}
 						filePath = isolatedSourcePath;
 						tempSourceFile = isolatedSourcePath;
 						needsCleanup = true;
 						sourcePrepared = true;
-						logger.info(`[transcode-video-operation] (${filename}) Copied local source file to isolated temporary workspace: ${isolatedSourcePath}`);
 					} catch (copyErr) {
 						logger.warn(`[transcode-video-operation] (${filename}) Failed to copy local file to isolated workspace, using candidate path:`, copyErr);
 						filePath = candidatePath;
@@ -1775,6 +2434,21 @@ export default {
 				},
 				files: uploadedFiles
 			};
+		}
+
+		// Archive original source video to private storage (e.g. r2_private) BEFORE multi-hour FFmpeg transcoding starts,
+		// so large source videos (3.3 GB+) appear in Cloudflare R2 immediately rather than waiting for all HLS qualities to finish.
+		if (originalStorageAdapter && originalStorageAdapter !== 'directus' && process_mode !== 'move_hls') {
+			try {
+				sourceBackupId = await uploadSourceBackupIfNeeded(targetFolderId, { allowDeferredLocalUnlink: true });
+				if (sourceBackupId) {
+					uploadedFiles.push({ filename_disk: fileObject.filename_disk, id: sourceBackupId });
+				}
+			} catch (earlyBackupErr) {
+				logger.warn(
+					`[transcode-video-operation] (${filename}) Early source backup upload to ${originalStorageAdapter} failed (will retry after transcoding completes): ${earlyBackupErr instanceof Error ? earlyBackupErr.message : String(earlyBackupErr)}`
+				);
+			}
 		}
 
 		if (process_mode === 'move_hls') {
@@ -2359,27 +3033,9 @@ export default {
 							fs.mkdirSync(tempDir, { recursive: true, mode: 0o755 });
 						}
 						const tempFilePath = path.join(tempDir, `${fileId}_${fileObject.filename_disk}`);
-						const assetUrl = `${baseUrl}/assets/${fileId}`;
 
-						logger.info(`[transcode-video-operation] (${filename}) Re-downloading source file from ${assetUrl} to ${tempFilePath}...`);
-
-						await new Promise<void>((resolve, reject) => {
-							const protocol = assetUrl.startsWith('https') ? https : http;
-							const request = protocol.get(assetUrl, (response) => {
-								if (response.statusCode !== 200) {
-									reject(new Error(`Failed to download file: HTTP ${response.statusCode}`));
-									return;
-								}
-								const writeStream = fs.createWriteStream(tempFilePath);
-								response.pipe(writeStream);
-								writeStream.on('finish', () => {
-									writeStream.close();
-									resolve();
-								});
-								writeStream.on('error', reject);
-							});
-							request.on('error', reject);
-						});
+						logger.info(`[transcode-video-operation] (${filename}) Re-downloading source file to ${tempFilePath}...`);
+						await downloadSourceFileStream(fileId, tempFilePath);
 
 						filePath = tempFilePath;
 						tempSourceFile = tempFilePath;
@@ -3277,6 +3933,18 @@ export default {
 		const filesAction = targetStorageDriver === 'local' ? 'registered' : 'uploaded';
 		logger.info(`[transcode-video-operation] (${filename}) All files ${filesAction} to Directus: ${uploadedFiles.length} files total`);
 
+		// Determine available qualities BEFORE cleaning up outputDir (otherwise outputDir is already deleted for cloud targets)
+		const availableQualities: number[] = [];
+		if (qualitiesRaw && qualitiesRaw.length > 0) {
+			for (const quality of qualitiesRaw) {
+				const qualityBasename = `${filename}_${quality.id}p.m3u8`;
+				const qualityFile = `${outputDir}/${qualityBasename}`;
+				if (fileIdMap[qualityBasename] || fs.existsSync(qualityFile)) {
+					availableQualities.push(quality.id);
+				}
+			}
+		}
+
 		// Clean up local transcoded files if using cloud storage
 		// For local storage, files should remain on disk
 		if (!isLocalTarget) {
@@ -3323,10 +3991,14 @@ export default {
 			}
 		}
 
-		// Upload original source video to private storage if configured (before tempSourceFile is cleaned up)
-		sourceBackupId = await uploadSourceBackupIfNeeded(targetFolderId);
-		if (sourceBackupId) {
-			uploadedFiles.push({ filename_disk: fileObject.filename_disk, id: sourceBackupId });
+		// Upload original source video to private storage if configured and not already completed early (before tempSourceFile is cleaned up)
+		if (!sourceBackupId) {
+			sourceBackupId = await uploadSourceBackupIfNeeded(targetFolderId);
+			if (sourceBackupId) {
+				uploadedFiles.push({ filename_disk: fileObject.filename_disk, id: sourceBackupId });
+			}
+		} else if (deferredLocalSourceUnlinkNeeded) {
+			unlinkLocalSourceFileIfNeeded(true);
 		}
 
 		// Clean up temporary source file if it was downloaded from cloud storage
@@ -3350,17 +4022,6 @@ export default {
 				}
 			} catch (error) {
 				logger.warn(`[transcode-video-operation] (${filename}) Could not delete temporary audio track ${tempAudioPath}:`, error);
-			}
-		}
-
-		// Determine available qualities
-		const availableQualities: number[] = [];
-		if (qualitiesRaw && qualitiesRaw.length > 0) {
-			for (const quality of qualitiesRaw) {
-				const qualityFile = `${outputDir}/${filename}_${quality.id}p.m3u8`;
-				if (fs.existsSync(qualityFile)) {
-					availableQualities.push(quality.id);
-				}
 			}
 		}
 
